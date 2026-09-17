@@ -113,6 +113,39 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     /// seed rather than letting a crowded frame fail the whole batch.
     private static let maxTrackers = 16
 
+    /// The pixel format we ask the capture output for. BGRA, and that is MEASURED.
+    ///
+    /// The camera is natively `420v`, so the standard advice — request the native
+    /// format, let nothing convert — says to ask for `420v`. On this hardware that is
+    /// backwards. BGRA is cheaper:
+    ///
+    ///     420v    24.45 ms CPU/frame        bgra    20.97 ms CPU/frame
+    ///
+    /// Six alternating 15 s runs, release build, M5, comparable scene complexity
+    /// (~1.1 boxes in view). Every `420v` run cost more than every `bgra` run.
+    ///
+    /// The conversion does not disappear when you ask for the native format — it moves.
+    /// AVFoundation converts to BGRA on the image signal processor essentially for
+    /// free, while Vision wants an RGB representation, so handing it YUV puts that
+    /// conversion on the CPU instead. Requesting "native" trades a free hardware
+    /// conversion for a paid software one.
+    ///
+    /// Kept as a knob rather than a constant because this is a property of the camera
+    /// and the OS, not of this code. Re-measure before trusting either default on other
+    /// hardware. `EDGE_DETECT_PIXEL_FORMAT=bgra|420f|420v`.
+    static var requestedPixelFormat: OSType {
+        switch ProcessInfo.processInfo.environment["EDGE_DETECT_PIXEL_FORMAT"]?.lowercased() {
+        case "420v": return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        case "420f": return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        default: return kCVPixelFormatType_32BGRA
+        }
+    }
+
+    private static func fourCC(_ code: OSType) -> String {
+        String(bytes: [UInt8(code >> 24 & 255), UInt8(code >> 16 & 255),
+                       UInt8(code >> 8 & 255), UInt8(code & 255)], encoding: .ascii) ?? "????"
+    }
+
     /// Minimum tracker quality to keep following a box. Distinct from the client's
     /// detection threshold — the two gate different things and are both applied.
     static let trackingQualityFloor: Float = 0.3
@@ -146,7 +179,17 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         session.addInput(input)
 
         let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+
+        // The env var is user input, so check it against what this output actually
+        // supports instead of handing AVFoundation a format it will reject.
+        var format = Self.requestedPixelFormat
+        if !output.availableVideoPixelFormatTypes.contains(format) {
+            let fallback = output.availableVideoPixelFormatTypes.first ?? kCVPixelFormatType_32BGRA
+            log("pixel format \(Self.fourCC(format)) unsupported here, falling back to "
+                + Self.fourCC(fallback))
+            format = fallback
+        }
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
         guard session.canAddOutput(output) else { throw PipelineError.cannotAddOutput }
@@ -154,7 +197,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
 
         session.commitConfiguration()
         session.startRunning()
-        log("capture started on \(device.localizedName), detecting every \(detectEvery) frame(s)")
+        log("capture started on \(device.localizedName), pixel format "
+            + "\(Self.fourCC(format)), detecting every \(detectEvery) frame(s)")
     }
 
     func captureOutput(_ output: AVCaptureOutput,
