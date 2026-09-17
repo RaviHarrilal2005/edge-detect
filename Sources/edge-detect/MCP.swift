@@ -75,14 +75,22 @@ final class MCPServer {
             reply(id, text("confidence threshold set to \(threshold)"))
 
         case "snapshot":
-            guard let jpeg = pipeline.annotatedJPEG() else {
+            guard let snap = pipeline.annotatedSnapshot() else {
                 reply(id, text("no frame captured yet — is the camera running?", isError: true)); return
             }
-            reply(id, ["content": [[
-                "type": "image",
-                "data": jpeg.base64EncodedString(),
-                "mimeType": "image/jpeg",
-            ]]])
+            // Ship the age alongside the pixels. The boxes drawn here always come from
+            // this exact frame, but this frame is not the newest one.
+            reply(id, ["content": [
+                ["type": "image",
+                 "data": snap.jpeg.base64EncodedString(),
+                 "mimeType": "image/jpeg"],
+                ["type": "text", "text": String(
+                    format: "Frame %d, %.0f ms old, %d box(es). Boxes and pixels are from "
+                          + "this same frame. Only detection frames are rendered (1 in %d), "
+                          + "so this trails the live feed by design — call get_detections "
+                          + "for the current boxes.",
+                    snap.frameNumber, snap.ageSeconds * 1000, snap.boxes, pipeline.detectEvery)],
+            ]])
 
         default:
             fail(id, code: -32602, message: "unknown tool: \(name)")
@@ -99,7 +107,7 @@ final class MCPServer {
         ],
         [
             "name": "snapshot",
-            "description": "The latest camera frame as a JPEG with bounding boxes drawn on it. Green boxes are fresh detections, amber are tracked.",
+            "description": "The most recent DETECTION frame as a JPEG with its own bounding boxes drawn on it, in green. Only detection frames are rendered, so snapshot boxes are always fresh detections, never tracked ones. Trails the live feed by up to a few frames; the reply states the exact age. For current boxes, including tracked ones, use get_detections.",
             "inputSchema": ["type": "object", "properties": [:] as [String: Any]],
         ],
         [

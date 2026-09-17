@@ -85,7 +85,20 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     // ever shows the capture queue blocking on an MCP read.
     private let lock = NSLock()
     private var detections: [Detection] = []
-    private var latestImage: CGImage?
+
+    /// A rendered frame paired with the boxes computed from THAT SAME frame.
+    ///
+    /// These two must travel together. Keeping them in separate fields is what let
+    /// snapshots draw frame t's tracker boxes onto frame t-2's pixels: the image only
+    /// refreshed on detection frames while the box list was overwritten on every
+    /// tracking frame in between. Pairing them makes that mismatch unrepresentable.
+    private struct SnapshotFrame {
+        let image: CGImage
+        let detections: [Detection]
+        let frameNumber: Int
+        let capturedAt: CFAbsoluteTime
+    }
+    private var snapshotFrame: SnapshotFrame?
     private var confidenceThreshold: Float = 0.3
     private var framesSeen = 0
     private var detectFrames = 0
@@ -162,7 +175,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         lock.unlock()
 
         if n % detectEvery == 1 || detectEvery == 1 {
-            detect(pixels, threshold: threshold)
+            detect(pixels, threshold: threshold, frameNumber: n)
         } else {
             track(pixels)
         }
@@ -170,7 +183,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
 
     // MARK: - Detect / track
 
-    private func detect(_ pixels: CVPixelBuffer, threshold: Float) {
+    private func detect(_ pixels: CVPixelBuffer, threshold: Float, frameNumber: Int) {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up)
         let humans = VNDetectHumanRectanglesRequest()
         let animals = VNRecognizeAnimalsRequest()
@@ -222,12 +235,17 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         // Drop the old handler with the old trackers; the new set gets a clean budget.
         sequence = VNSequenceRequestHandler()
 
+        let paired = image.map {
+            SnapshotFrame(image: $0, detections: Array(boxes),
+                          frameNumber: frameNumber, capturedAt: CFAbsoluteTimeGetCurrent())
+        }
+
         lock.lock()
         detectFrames += 1
         trackers = Array(fresh)
         detections = Array(boxes)
         lastError = nil
-        if let image { latestImage = image }
+        if let paired { snapshotFrame = paired }
         lock.unlock()
     }
 
@@ -310,12 +328,18 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     }
 
     /// The "display": latest frame with boxes burned in, as JPEG.
-    func annotatedJPEG(quality: Double = 0.8) -> Data? {
+    /// The most recent DETECTION frame with its own boxes burned in, plus how stale it
+    /// is. Deliberately not the newest frame: tracking frames are not rendered, so this
+    /// lags by up to `detectEvery` frames. Callers are told the age rather than being
+    /// left to assume it is live.
+    func annotatedSnapshot(quality: Double = 0.8)
+        -> (jpeg: Data, frameNumber: Int, ageSeconds: Double, boxes: Int)? {
         lock.lock()
-        let image = latestImage
-        let boxes = detections
+        let frame = snapshotFrame
         lock.unlock()
-        guard let image else { return nil }
+        guard let frame else { return nil }
+        let image = frame.image
+        let boxes = frame.detections
 
         let w = image.width, h = image.height
         guard let ctx = CGContext(data: nil, width: w, height: h,
@@ -333,6 +357,9 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
                               y: (1 - d.y - d.height) * Double(h),
                               width: d.width * Double(w),
                               height: d.height * Double(h))
+            // Snapshots only ever carry detection-frame boxes today, so the amber branch
+            // is unreachable from annotatedSnapshot. Kept so this stays correct if it is
+            // ever handed a tracked box.
             ctx.setStrokeColor(d.tracked
                 ? CGColor(red: 1, green: 0.72, blue: 0, alpha: 1)      // amber = tracked
                 : CGColor(red: 0, green: 0.95, blue: 0.45, alpha: 1))  // green = fresh detection
@@ -348,7 +375,10 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         CGImageDestinationAddImage(dest, out,
             [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
-        return data as Data
+        return (jpeg: data as Data,
+                frameNumber: frame.frameNumber,
+                ageSeconds: CFAbsoluteTimeGetCurrent() - frame.capturedAt,
+                boxes: boxes.count)
     }
 
     private func draw(_ text: String, at point: CGPoint, in ctx: CGContext, frameWidth: Int) {
