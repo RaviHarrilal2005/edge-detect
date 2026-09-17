@@ -12,21 +12,28 @@ import Vision
 /// here, rather than leaving every consumer to remember.
 struct Detection: Codable {
     let label: String
+    /// The detector's semantic confidence — "how sure that this is a face". Carried
+    /// forward unchanged for as long as the box survives on the tracker.
     let confidence: Float
+    /// The tracker's quality score for this frame; nil on a fresh detection.
+    /// NOT comparable to `confidence`: it measures how well the box was followed,
+    /// not how likely the thing inside it is what we say it is.
+    let trackingConfidence: Float?
     let x: Double
     let y: Double
     let width: Double
     let height: Double
     let tracked: Bool
 
-    init(box: CGRect, label: String, confidence: Float, tracked: Bool) {
+    init(box: CGRect, label: String, confidence: Float, trackingConfidence: Float? = nil) {
         self.label = label
         self.confidence = confidence
+        self.trackingConfidence = trackingConfidence
         self.x = Double(box.origin.x)
         self.y = Double(1 - box.origin.y - box.height)
         self.width = Double(box.width)
         self.height = Double(box.height)
-        self.tracked = tracked
+        self.tracked = trackingConfidence != nil   // derived, so the two cannot disagree
     }
 }
 
@@ -39,6 +46,10 @@ struct Stats: Codable {
     let confidence: Float
     let uptimeSeconds: Double
     let cameraRunning: Bool
+    /// Set when the most recent frame failed. The key is ABSENT from the JSON when the
+    /// last frame was clean (Swift omits nil optionals), so read it as "absent = fine".
+    /// Without this, an empty detection list cannot be told apart from a broken one.
+    let lastError: String?
 }
 
 enum PipelineError: Error, CustomStringConvertible {
@@ -59,7 +70,12 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "edge-detect.capture")
     private let ciContext = CIContext()
-    private let sequence = VNSequenceRequestHandler()
+    /// Recreated on every reseed. Vision caps how many trackers one sequence handler
+    /// may hold, and slots are only released when the handler goes away — reusing a
+    /// single handler for the whole session exhausts the budget within seconds and
+    /// tracking then fails permanently. Capture-queue confined; detect() and track()
+    /// are serialized by that queue, so it needs no lock.
+    private var sequence = VNSequenceRequestHandler()
 
     /// Run full detection on 1 frame in `detectEvery`; track on the rest.
     /// This is the frame-skip budget — the whole point of the pipeline.
@@ -76,8 +92,29 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     private var trackFrames = 0
     private var frameIntervals: [Double] = []
     private var lastFrameAt: CFAbsoluteTime = 0
-    private var trackers: [(request: VNTrackObjectRequest, label: String)] = []
+    private var trackers: [(request: VNTrackObjectRequest, label: String, confidence: Float)] = []
+    private var lastError: String?
     private let startedAt = Date()
+
+    /// Vision refuses to allocate beyond its internal tracker limit, so cap what we
+    /// seed rather than letting a crowded frame fail the whole batch.
+    private static let maxTrackers = 16
+
+    /// Minimum tracker quality to keep following a box. Distinct from the client's
+    /// detection threshold — the two gate different things and are both applied.
+    static let trackingQualityFloor: Float = 0.3
+
+    /// Whether a tracked box survives another frame.
+    ///
+    /// Both gates apply and they measure different things: `trackingQuality` is how
+    /// well the tracker followed the box, `detectorConfidence` is how sure the
+    /// detector was about what is in it. Collapsing the two is what made
+    /// `set_confidence` silently stop applying to tracked boxes.
+    static func survivesTracking(trackingQuality: Float,
+                                 detectorConfidence: Float,
+                                 threshold: Float) -> Bool {
+        trackingQuality >= trackingQualityFloor && detectorConfidence >= threshold
+    }
 
     init(detectEvery: Int) {
         self.detectEvery = max(1, detectEvery)
@@ -142,6 +179,14 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         do {
             try handler.perform([humans, animals, faces])
         } catch {
+            // Publish the failure. Returning early would leave the previous frame's
+            // boxes in place with no way for a client to know they are stale.
+            lock.lock()
+            detectFrames += 1
+            detections = []
+            trackers = []
+            lastError = "detection failed: \(error.localizedDescription)"
+            lock.unlock()
             log("detection failed: \(error.localizedDescription)")
             return
         }
@@ -158,23 +203,30 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
             found.append((o, "face", o.confidence))
         }
 
-        let fresh = found.map {
-            (request: VNTrackObjectRequest(detectedObjectObservation: $0.observation), label: $0.label)
+        // Highest-confidence first, so a crowded frame keeps the best boxes when capped.
+        let kept = found.sorted { $0.confidence > $1.confidence }.prefix(Self.maxTrackers)
+        let fresh = kept.map {
+            (request: VNTrackObjectRequest(detectedObjectObservation: $0.observation),
+             label: $0.label,
+             confidence: $0.confidence)
         }
-        let boxes = found.map {
-            Detection(box: $0.observation.boundingBox, label: $0.label,
-                      confidence: $0.confidence, tracked: false)
+        let boxes = kept.map {
+            Detection(box: $0.observation.boundingBox, label: $0.label, confidence: $0.confidence)
         }
 
         // ponytail: render the snapshot frame only on detect frames (1-in-N), not
         // every frame. Snapshots can be up to N frames stale; that is ~50ms at N=3.
-        let image = ciContext.createCGImage(CIImage(cvPixelBuffer: pixels),
-                                            from: CIImage(cvPixelBuffer: pixels).extent)
+        let source = CIImage(cvPixelBuffer: pixels)
+        let image = ciContext.createCGImage(source, from: source.extent)
+
+        // Drop the old handler with the old trackers; the new set gets a clean budget.
+        sequence = VNSequenceRequestHandler()
 
         lock.lock()
         detectFrames += 1
-        trackers = fresh
-        detections = boxes
+        trackers = Array(fresh)
+        detections = Array(boxes)
+        lastError = nil
         if let image { latestImage = image }
         lock.unlock()
     }
@@ -182,6 +234,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     private func track(_ pixels: CVPixelBuffer) {
         lock.lock()
         let current = trackers
+        let threshold = confidenceThreshold
         lock.unlock()
 
         guard !current.isEmpty else {
@@ -192,18 +245,32 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         do {
             try sequence.perform(current.map(\.request), on: pixels, orientation: .up)
         } catch {
+            // Drop the trackers rather than resuming from a failed sequence; the next
+            // detection frame reseeds them cleanly.
+            lock.lock()
+            trackFrames += 1
+            detections = []
+            trackers = []
+            lastError = "tracking failed: \(error.localizedDescription)"
+            lock.unlock()
             log("tracking failed: \(error.localizedDescription)")
             return
         }
 
         var boxes: [Detection] = []
-        var surviving: [(request: VNTrackObjectRequest, label: String)] = []
+        var surviving: [(request: VNTrackObjectRequest, label: String, confidence: Float)] = []
         for item in current {
-            guard let obs = item.request.results?.first as? VNDetectedObjectObservation,
-                  obs.confidence > 0.3 else { continue }
+            guard let obs = item.request.results?.first as? VNDetectedObjectObservation else { continue }
+            // Two independent gates. Tracker quality decides whether we can still
+            // follow the box; the client's threshold applies to the DETECTOR's
+            // confidence, which is why it has to be carried along with the tracker.
+            guard Self.survivesTracking(trackingQuality: obs.confidence,
+                                        detectorConfidence: item.confidence,
+                                        threshold: threshold) else { continue }
             item.request.inputObservation = obs   // feed this frame's box into the next
             boxes.append(Detection(box: obs.boundingBox, label: item.label,
-                                   confidence: obs.confidence, tracked: true))
+                                   confidence: item.confidence,
+                                   trackingConfidence: obs.confidence))
             surviving.append(item)
         }
 
@@ -211,6 +278,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         trackFrames += 1
         trackers = surviving
         detections = boxes
+        lastError = nil
         lock.unlock()
     }
 
@@ -237,7 +305,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
                      detectEvery: detectEvery,
                      confidence: confidenceThreshold,
                      uptimeSeconds: Date().timeIntervalSince(startedAt),
-                     cameraRunning: session.isRunning)
+                     cameraRunning: session.isRunning,
+                     lastError: lastError)
     }
 
     /// The "display": latest frame with boxes burned in, as JPEG.
