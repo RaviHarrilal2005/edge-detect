@@ -46,6 +46,12 @@ struct Stats: Codable {
     let confidence: Float
     let uptimeSeconds: Double
     let cameraRunning: Bool
+    /// Capture resolution actually in use, e.g. "1280x720".
+    let resolution: String
+    /// Mean wall time of the last 60 detect / track calls, in ms. Whole-process CPU
+    /// cannot say which half of the pipeline is expensive; these can.
+    let detectMs: Double
+    let trackMs: Double
     /// Set when the most recent frame failed. The key is ABSENT from the JSON when the
     /// last frame was clean (Swift omits nil optionals), so read it as "absent = fine".
     /// Without this, an empty detection list cannot be told apart from a broken one.
@@ -104,6 +110,10 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
     private var detectFrames = 0
     private var trackFrames = 0
     private var frameIntervals: [Double] = []
+    private var detectDurations: [Double] = []
+    private var trackDurations: [Double] = []
+    private var resolution = "not started"
+    private var cameraRunning = false
     private var lastFrameAt: CFAbsoluteTime = 0
     private var trackers: [(request: VNTrackObjectRequest, label: String, confidence: Float)] = []
     private var lastError: String?
@@ -162,6 +172,25 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         trackingQuality >= trackingQualityFloor && detectorConfidence >= threshold
     }
 
+    /// Capture resolution. 1280x720 stays the default until a lower one is measured
+    /// to keep detection quality; `EDGE_DETECT_RESOLUTION=640x480|960x540|1280x720`.
+    static var requestedPreset: AVCaptureSession.Preset {
+        switch ProcessInfo.processInfo.environment["EDGE_DETECT_RESOLUTION"] {
+        case "640x480": return .vga640x480
+        case "960x540": return .qHD960x540
+        default: return .hd1280x720
+        }
+    }
+
+    private static func appendCapped(_ value: Double, to samples: inout [Double]) {
+        samples.append(value)
+        if samples.count > 60 { samples.removeFirst() }
+    }
+
+    private static func mean(_ samples: [Double]) -> Double {
+        samples.isEmpty ? 0 : samples.reduce(0, +) / Double(samples.count)
+    }
+
     init(detectEvery: Int) {
         self.detectEvery = max(1, detectEvery)
         super.init()
@@ -171,7 +200,13 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
 
     func start() throws {
         session.beginConfiguration()
-        session.sessionPreset = .hd1280x720
+        // The env var is user input: check it before AVFoundation throws on it.
+        var preset = Self.requestedPreset
+        if !session.canSetSessionPreset(preset) {
+            log("resolution preset \(preset.rawValue) unsupported here, using 1280x720")
+            preset = .hd1280x720
+        }
+        session.sessionPreset = preset
 
         guard let device = AVCaptureDevice.default(for: .video) else { throw PipelineError.noCamera }
         let input = try AVCaptureDeviceInput(device: device)
@@ -197,6 +232,13 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
 
         session.commitConfiguration()
         session.startRunning()
+        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        lock.lock()
+        // Recorded here, on the thread that owns the session, so stats never has to
+        // touch AVCaptureSession from the MCP thread.
+        cameraRunning = session.isRunning
+        resolution = "\(dims.width)x\(dims.height)"
+        lock.unlock()
         log("capture started on \(device.localizedName), pixel format "
             + "\(Self.fourCC(format)), detecting every \(detectEvery) frame(s)")
     }
@@ -212,17 +254,26 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         let n = framesSeen
         let threshold = confidenceThreshold
         if lastFrameAt > 0 {
-            frameIntervals.append(now - lastFrameAt)
-            if frameIntervals.count > 60 { frameIntervals.removeFirst() }
+            Self.appendCapped(now - lastFrameAt, to: &frameIntervals)
         }
         lastFrameAt = now
         lock.unlock()
 
-        if n % detectEvery == 1 || detectEvery == 1 {
+        let isDetectFrame = n % detectEvery == 1 || detectEvery == 1
+        let started = CFAbsoluteTimeGetCurrent()
+        if isDetectFrame {
             detect(pixels, threshold: threshold, frameNumber: n)
         } else {
             track(pixels)
         }
+        let ms = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        lock.lock()
+        if isDetectFrame {
+            Self.appendCapped(ms, to: &detectDurations)
+        } else {
+            Self.appendCapped(ms, to: &trackDurations)
+        }
+        lock.unlock()
     }
 
     // MARK: - Detect / track
@@ -357,9 +408,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
 
     func currentStats() -> Stats {
         lock.lock(); defer { lock.unlock() }
-        let mean = frameIntervals.isEmpty
-            ? 0
-            : frameIntervals.reduce(0, +) / Double(frameIntervals.count)
+        let mean = Self.mean(frameIntervals)
         return Stats(fps: mean > 0 ? 1 / mean : 0,
                      framesSeen: framesSeen,
                      detectFrames: detectFrames,
@@ -367,7 +416,10 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
                      detectEvery: detectEvery,
                      confidence: confidenceThreshold,
                      uptimeSeconds: Date().timeIntervalSince(startedAt),
-                     cameraRunning: session.isRunning,
+                     cameraRunning: cameraRunning,
+                     resolution: resolution,
+                     detectMs: Self.mean(detectDurations),
+                     trackMs: Self.mean(trackDurations),
                      lastError: lastError)
     }
 
